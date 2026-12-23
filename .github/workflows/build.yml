@@ -10,6 +10,8 @@ on:
 
 jobs:
   build:
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -18,18 +20,32 @@ jobs:
           fetch-depth: 0
 
       - name: Inject Version
+        id: version
         run: |
           LATEST_TAG=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || echo "v0.0.1")
           BASE_VER=$(echo "$LATEST_TAG" | sed 's/^v//')
           TIMESTAMP=$(date +%Y%m%d%H%M)
           SHORT_SHA=$(git rev-parse --short HEAD)
 
-          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            RAW_VER=$(echo "${{ github.ref_name }}" | sed 's/^v//')
-            FINAL_VER="${RAW_VER}-1"
-            # apk revision format: 1.2.3-r1
-            APK_VER="${RAW_VER}-r1"
+          TAG=""
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="$GITHUB_REF_NAME"
+          elif [[ "$GITHUB_REPOSITORY" == choicky/luci-app-singbox-admin && "$GITHUB_REF" == refs/heads/custom ]]; then
+            # A manual run on custom publishes the selected revision. Only pushes bumping RELEASE_VERSION publish.
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || ! git diff --quiet HEAD^ HEAD -- RELEASE_VERSION; then
+              TAG="v$(cat RELEASE_VERSION)"
+            fi
+          fi
+
+          if [[ -n "$TAG" ]]; then
+            [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-r([0-9]+))?$ ]] || exit 1
+            RAW_VER="${BASH_REMATCH[1]}"
+            REV="${BASH_REMATCH[3]:-1}"
+            FINAL_VER="${RAW_VER}-${REV}"
+            APK_VER="${RAW_VER}-r${REV}"
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           else
+            BASE_VER="${BASE_VER%-r*}"
             # Dev build. The .ipk name keeps the short SHA; apk's version
             # grammar forbids it (no arbitrary '-' segments / hex), so the .apk
             # uses the '_git<timestamp>' suffix apk understands, revision r0.
@@ -112,7 +128,7 @@ jobs:
             --info "arch:noarch" \
             --info "license:MIT" \
             --info "origin:luci-app-singbox-admin" \
-            --info "url:https://github.com/yukiinagato/luci-app-singbox-admin" \
+            --info "url:https://github.com/${{ github.repository }}" \
             --info "maintainer:Yukiinagato" \
             --info "depends:luci-base sing-box nftables" \
             --script "post-install:$PWD/apk_scripts/post-install" \
@@ -123,22 +139,20 @@ jobs:
         run: |
           mkdir -p artifacts
           mv *.ipk artifacts/luci-app-singbox-admin_${{ env.FINAL_VER }}_all.ipk 2>/dev/null || true
-          ls -la artifacts/
+          cd artifacts
+          sha256sum *.apk *.ipk > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Upload to Actions
         uses: actions/upload-artifact@v4
         with:
-          name: ipk-${{ github.ref_name }}-${{ env.FINAL_VER }}
+          name: ipk-${{ github.sha }}
           path: artifacts/*
           if-no-files-found: error
 
   release:
     needs: build
-    # Publish a GitHub Release only for version tags. Branch pushes still build
-    # and upload artifacts (above) for validation, but must not create/update a
-    # rolling "latest" release -- that was marking a prerelease as latest over
-    # the real versioned releases, and failed on every push anyway.
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: needs.build.outputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -150,10 +164,12 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Create/Update Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          files: artifacts/*
-          make_latest: true
-          generate_release_notes: true
+      - name: Publish new release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          cd artifacts
+          sha256sum -c SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "luci-app-singbox-admin $TAG" --generate-notes --latest *.apk *.ipk SHA256SUMS
