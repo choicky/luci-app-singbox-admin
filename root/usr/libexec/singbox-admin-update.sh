@@ -62,6 +62,11 @@ while [ "$#" -gt 0 ]; do
 	esac
 done
 
+# Ignore local curl settings and treat a custom URL as one HTTP(S) resource.
+fetch_curl() {
+	curl -q -g -sSL --proto '=http,https' --connect-timeout 15 "$@"
+}
+
 if [ -n "$URL" ]; then
 	case "$URL" in
 		http://*|https://*) ;;
@@ -85,14 +90,21 @@ else
 	# 1.13.0 ships an .ipk but no .apk), so a version picked from the tag list
 	# can 404 mid-download. HEAD the exact asset and fail early with a clear
 	# message. Uses the (unmetered) download host, NOT api.github.com, which is
-	# rate-limited to 60 req/h and would fail open once exhausted. rc 8 = HTTP
-	# error (404); a network failure (other rc) must NOT block -- the real
-	# download below is the ultimate gate.
+	# rate-limited to 60 req/h and would fail open once exhausted.
+	# A failed probe is inconclusive. Let the download decide unless the
+	# asset is missing (HTTP 404, or the existing spider exit code 8).
 	case "$PKG_MGR" in opkg) EXT="ipk" ;; apk) EXT="apk" ;; *) EXT="" ;; esac
-	if command -v uclient-fetch >/dev/null 2>&1; then SPIDER="uclient-fetch"; else SPIDER="wget"; fi
-	SP_RC=0
-	"$SPIDER" -T 15 --spider "$URL" >/dev/null 2>&1 || SP_RC="$?"
-	if [ "$SP_RC" = "8" ]; then
+	missing=0
+	if command -v curl >/dev/null 2>&1; then
+		code="$(fetch_curl -I --max-time 15 -o /dev/null -w '%{http_code}' "$URL" 2>/dev/null)" || code=000
+		if [ "$code" = 404 ]; then missing=1; fi
+	else
+		if command -v uclient-fetch >/dev/null 2>&1; then SPIDER="uclient-fetch"; else SPIDER="wget"; fi
+		SP_RC=0
+		"$SPIDER" -T 15 --spider "$URL" >/dev/null 2>&1 || SP_RC="$?"
+		if [ "$SP_RC" = 8 ]; then missing=1; fi
+	fi
+	if [ "$missing" -eq 1 ]; then
 		fail "sing-box ${VERSION} has no OpenWrt .${EXT} package for ${ARCH}. Pick a different version (older and alpha releases often ship no ${EXT} build for this arch)."
 	fi
 fi
@@ -115,7 +127,9 @@ case "$URL" in
 esac
 
 log "Downloading $URL"
-if command -v uclient-fetch >/dev/null 2>&1; then
+if command -v curl >/dev/null 2>&1; then
+	fetch_curl -f --max-time 180 -o "$DLFILE" "$URL" || fail "Download failed."
+elif command -v uclient-fetch >/dev/null 2>&1; then
 	uclient-fetch -T 30 -O "$DLFILE" "$URL" || fail "Download failed."
 else
 	wget -T 30 -O "$DLFILE" "$URL" || fail "Download failed."
@@ -141,6 +155,10 @@ install_apk() {
 	# device's repo keys (same as manual upstream install instructions).
 	if ! APK_OUT="$(apk add --allow-untrusted --force-overwrite "$DLFILE" 2>&1)"; then
 		echo "$APK_OUT" >&2
+		if [ "$WAS_RUNNING" -eq 1 ] && ! "$INIT" status >/dev/null 2>&1; then
+			log "Attempting to start sing-box again after apk failure."
+			"$INIT" start || log "WARNING: could not start sing-box after apk failure."
+		fi
 		fail "apk add failed (architecture mismatch or missing deps?)."
 	fi
 
