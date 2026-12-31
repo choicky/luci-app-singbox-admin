@@ -240,8 +240,7 @@ function detect_raw_arch() {
 
 /* The sing-box release assets named sing-box_<ver>_openwrt_<arch>.ipk|.apk
  * use the OpenWrt package architecture (e.g. "x86_64", "aarch64_generic").
- * opkg reports it via print-architecture; apk-based systems (OpenWrt
- * mainline) via --print-arch -- same string, no mapping table needed. */
+ * Some apk builds only report the CPU family via --print-arch. */
 function detect_opkg_arch() {
 	const lines = split(run_capture('opkg print-architecture 2>/dev/null'), '\n');
 	let best = null;
@@ -274,6 +273,20 @@ function detect_platform_arch() {
 	const raw = detect_raw_arch();
 	const opkg = detect_opkg_arch();
 	const openwrt = opkg || detect_apk_arch();
+
+	/* On Rockchip, apk can report "aarch64" for an aarch64_generic
+	 * installation. Prefer the installed package's exact ARM64 variant. */
+	if (openwrt == 'aarch64' || openwrt == 'arm64') {
+		if (opkg == null) {
+			const installed = run_capture('apk list --installed sing-box 2>/dev/null');
+			const m = match(installed, /^sing-box-[0-9][^[:space:]]*[[:space:]]+(aarch64_[a-z0-9_-]+)[[:space:]]/);
+
+			if (m)
+				return [raw[0], m[1], 'apk list --installed sing-box'];
+		}
+
+		return [raw[0], 'aarch64_generic', 'ARM64 fallback'];
+	}
 
 	if (openwrt != null)
 		return [raw[0], openwrt, (opkg != null) ? 'opkg print-architecture' : 'apk --print-arch'];

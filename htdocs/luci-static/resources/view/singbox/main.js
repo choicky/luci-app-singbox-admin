@@ -87,6 +87,10 @@ function buildArchOptions(arches, autoArch) {
 
 	const opts = [];
 
+	/* Don't let the browser silently pick the first x86 package. */
+	if (arches.indexOf(autoArch) < 0)
+		opts.push(E('option', { 'value': '', 'disabled': '', 'selected': '' }, _('Select architecture…')));
+
 	order.forEach(function(code) {
 		if (!groups[code])
 			return;
@@ -263,6 +267,12 @@ return view.extend({
 
 		const picked = (verSel.value !== '__custom__') && (archSel.value !== 'custom');
 		const url = urlEl ? urlEl.value.trim() : '';
+
+		if (!url && !archSel.value) {
+			btn.disabled = true;
+			note.textContent = '';
+			return;
+		}
 
 		if (url || !picked) {
 			btn.disabled = false;
@@ -485,6 +495,7 @@ return view.extend({
 		verSel.addEventListener('change', function() { syncVerInput(); check(); });
 		container.querySelector('#sb-url-input').addEventListener('input', check);
 		syncVerInput();
+		container.querySelector('#sb-update-btn').disabled = !archSel.value;
 		check();
 
 		poll.add(L.bind(this.refreshStatus, this), 5);
